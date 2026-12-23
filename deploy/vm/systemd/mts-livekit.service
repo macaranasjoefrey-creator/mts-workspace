@@ -1,0 +1,42 @@
+[Unit]
+Description=LiveKit server for MTS voice calls
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=mts-livekit
+Group=mts-livekit
+EnvironmentFile=/etc/mts/livekit.env
+# The portal and the agent read the same file, so the key pair cannot drift.
+ExecStart=/bin/sh -c 'LIVEKIT_KEYS="$LIVEKIT_API_KEY: $LIVEKIT_API_SECRET" exec /usr/local/bin/livekit-server --config /etc/mts/livekit.yaml'
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+MemoryMax=1G
+# Audio stutters before anything else does when the CPU is busy.
+CPUWeight=300
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+IPAddressDeny=169.254.169.254
+
+[Install]
+WantedBy=multi-user.target

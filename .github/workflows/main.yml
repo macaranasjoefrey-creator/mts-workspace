@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [main, migration/azure-vm]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Holds no production credentials: pull requests run this too.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Look for committed secrets
+        run: node scripts/check-release-secrets.mjs
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Package the release
+        id: package
+        run: |
+          node scripts/package-release.mjs --sha "$GITHUB_SHA"
+          echo "sha256=$(cut -d' ' -f1 "release/mts-portal-$GITHUB_SHA.tar.gz.sha256")" >> "$GITHUB_OUTPUT"
+      - name: Run the packaged release against an empty database
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          tar -xzf "release/mts-portal-$GITHUB_SHA.tar.gz" -C "$RUNNER_TEMP/release"
+          node scripts/release-smoke.mjs "$RUNNER_TEMP/release"
+        env:
+          SMOKE_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/postgres
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push'
+        with:
+          name: release
+          path: release/mts-portal-${{ github.sha }}.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  # Runs deploy/vm on a disposable Ubuntu 24.04 machine, like the real VM.
+  vm:
+    needs: check
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release
+      - name: Set up, deploy, break, restore and promote
+        run: sudo CI=true deploy/ci/test-vm.sh "mts-portal-$GITHUB_SHA.tar.gz" "$GITHUB_SHA"
+
+  # Off until a repository variable is set to "true":
+  #   DEPLOY_REHEARSAL   migration/azure-vm → the private rehearsal VM
+  #   DEPLOY_PRODUCTION  main → production. Set it only after cutover, and
+  #                      remove DEPLOY_REHEARSAL before that VM is promoted.
+  # The organization's GitHub plan has no protected environments or branches for
+  # private repositories, so anyone who can push to main can deploy.
+  deploy:
+    needs: [check, vm]
+    if: >-
+      github.event_name == 'push' && (
+        (github.ref == 'refs/heads/main' && vars.DEPLOY_PRODUCTION == 'true') ||
+        (github.ref == 'refs/heads/migration/azure-vm' && vars.DEPLOY_REHEARSAL == 'true' && vars.DEPLOY_PRODUCTION != 'true')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: deploy-vm
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # sign in to Azure without a stored password
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: deploy/ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release
+      - uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Open SSH for this runner
+        run: deploy/ci/ssh-rule.sh open
+      - name: Deploy
+        run: deploy/ci/send-release.sh portal "$GITHUB_SHA" "$SHA256" "mts-portal-$GITHUB_SHA.tar.gz"
+        env:
+          SHA256: ${{ needs.check.outputs.sha256 }}
+          MTS_HOST: ${{ vars.MTS_HOST }}
+          MTS_HOST_KEY: ${{ vars.MTS_HOST_KEY }}
+          MTS_DEPLOY_KEY: ${{ secrets.MTS_DEPLOY_KEY }}
+      - name: Close SSH again
+        if: always()
+        run: deploy/ci/ssh-rule.sh close

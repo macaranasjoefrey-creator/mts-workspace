@@ -1,0 +1,116 @@
+#!/opt/mts/agent/current/.venv/bin/python
+"""Call the voice agent on this VM as a guest and report what happened.
+
+    sudo mts-test-call               join, then listen for the agent's greeting
+    sudo mts-test-call --join-only   only check that the agent picks up
+
+A guest call has no customer attached, so the agent cannot touch any account. A
+full test uses the voice model for a few seconds, which Google bills.
+"""
+
+import array
+import asyncio
+import json
+import math
+import os
+import sys
+import time
+import uuid
+from collections.abc import Coroutine
+
+from livekit import api, rtc
+
+WAIT = 30
+
+
+def settings() -> dict[str, str]:
+    path = os.getenv("MTS_LIVEKIT_ENV", "/etc/mts/livekit.env")
+    with open(path, encoding="utf-8") as file:
+        return dict(line.strip().split("=", 1) for line in file if "=" in line)
+
+
+async def listen(track: rtc.Track, sound: dict[str, float]) -> None:
+    """Keep the loudest moment heard on any track, 0 to 1."""
+    async for event in rtc.AudioStream(track):
+        samples = array.array("h", bytes(event.frame.data))
+        if samples:
+            rms = math.sqrt(sum(s * s for s in samples) / len(samples)) / 32768
+            sound["peak"] = max(sound["peak"], rms)
+
+
+async def main() -> int:
+    join_only = "--join-only" in sys.argv
+    env = settings()
+    url = os.getenv("MTS_LIVEKIT_URL", "ws://127.0.0.1:7880")
+    token = (
+        api.AccessToken(env["LIVEKIT_API_KEY"], env["LIVEKIT_API_SECRET"])
+        .with_identity("test-call")
+        .with_grants(api.VideoGrants(room_join=True, room=f"test-{uuid.uuid4()}"))
+        .with_room_config(
+            api.RoomConfiguration(
+                agents=[
+                    api.RoomAgentDispatch(
+                        agent_name="mts-agent", metadata=json.dumps({})
+                    )
+                ]
+            )
+        )
+        .to_jwt()
+    )
+    room = rtc.Room()
+    joined: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    sound = {"peak": 0.0}
+    said: list[str] = []
+    speaking = asyncio.Event()
+    tasks: set[asyncio.Task[None]] = set()
+
+    def keep(coroutine: Coroutine[None, None, None]) -> None:
+        task = asyncio.create_task(coroutine)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    async def read(reader: rtc.TextStreamReader) -> None:
+        async for part in reader:
+            said.append(part)
+            speaking.set()
+
+    # What the agent says also arrives as text, which tells speech from the
+    # background office sound.
+    room.register_text_stream_handler(
+        "lk.transcription", lambda reader, _identity: keep(read(reader))
+    )
+
+    @room.on("participant_connected")
+    def _(_participant: rtc.RemoteParticipant) -> None:
+        if not joined.done():
+            joined.set_result(None)
+
+    @room.on("track_subscribed")
+    def _(track: rtc.Track, *_args: object) -> None:
+        if track.kind == rtc.TrackKind.KIND_AUDIO:
+            keep(listen(track, sound))
+
+    started = time.monotonic()
+    try:
+        await asyncio.wait_for(room.connect(url, token), WAIT)
+        print(f"connected in {time.monotonic() - started:.1f}s")
+        if room.remote_participants and not joined.done():
+            joined.set_result(None)
+        await asyncio.wait_for(joined, WAIT)
+        print(f"the agent picked up after {time.monotonic() - started:.1f}s")
+        if join_only:
+            return 0
+        await asyncio.wait_for(speaking.wait(), WAIT)
+        print(f"it spoke after {time.monotonic() - started:.1f}s")
+        await asyncio.sleep(5)
+        print(f"it said: {''.join(said).strip()}")
+        print(f"loudest sound: {sound['peak']:.3f}")
+        return 0 if sound["peak"] > 0.01 else 1
+    except TimeoutError:
+        print("no answer in time; see journalctl -u mts-agent", file=sys.stderr)
+        return 1
+    finally:
+        await room.disconnect()
+
+
+raise SystemExit(asyncio.run(main()))

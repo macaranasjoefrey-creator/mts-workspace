@@ -1,0 +1,65 @@
+#!/bin/bash
+# Report what needs an operator. Every finding is printed, which
+# puts it in the journal when the timer runs this. When
+# ALERT_WEBHOOK_URL is set in /etc/mts/alert.env, a change in the findings is
+# also posted there as {"text": "…"}. A dead VM cannot run this; the Azure
+# availability alert covers that.
+set -uo pipefail
+STATE=/var/lib/mts/check.last
+MODE=$(cat /etc/mts/mode 2>/dev/null || echo rehearsal)
+found=()
+
+ok() { curl --silent --fail --max-time 10 --output /dev/null "$1"; }
+
+for unit in postgresql caddy mts-portal mts-livekit; do
+  systemctl is-active --quiet "$unit" || found+=("$unit is not running")
+done
+ok http://127.0.0.1:7880/ || found+=("the LiveKit server is not answering")
+ok http://127.0.0.1:3000/readyz || found+=("the portal is not ready")
+if systemctl is-enabled --quiet mts-agent 2>/dev/null; then
+  ok http://127.0.0.1:8081/ || found+=("the voice agent is not connected to LiveKit")
+fi
+if [ "$MODE" = production ]; then
+  systemctl is-active --quiet mts-jobs.timer || found+=("the hourly job timer is off")
+fi
+for unit in mts-jobs.service mts-backup@full.service mts-backup@diff.service; do
+  systemctl is-failed --quiet "$unit" && found+=("the last run of $unit failed")
+done
+
+disk=$(df --output=pcent / | tail -1 | tr -dc 0-9)
+[ "$disk" -ge 80 ] && found+=("the disk is ${disk}% full")
+available=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+[ "$available" -lt 500 ] && found+=("only ${available} MB of memory is available")
+swap=$(awk '/SwapTotal/ {t=$2} /SwapFree/ {f=$2} END {print int((t-f)/1024)}' /proc/meminfo)
+[ "$swap" -ge 1024 ] && found+=("${swap} MB of swap is in use")
+
+# Postgres' own view of archiving: a failure newer than the last success, or a
+# finished segment still waiting after five minutes.
+sql() { runuser -u postgres -- psql -XAtqc "$1" 2>/dev/null; }
+failing=$(sql "select coalesce(last_failed_time > coalesce(last_archived_time, '-infinity'), false) from pg_stat_archiver")
+[ "$failing" = t ] && found+=("database log archiving is failing")
+waiting=$(sql "select count(*) from pg_ls_archive_statusdir() where name like '%.ready' and modification < now() - interval '5 minutes'")
+[ "${waiting:-0}" -gt 0 ] && found+=("$waiting database log files have waited over five minutes to be archived")
+
+last=$(runuser -u postgres -- pgbackrest --stanza=mts --output=json info 2>/dev/null |
+  jq -r '[.[0].backup[]?.timestamp.stop] | max // 0' 2>/dev/null)
+age=$((($(date +%s) - ${last:-0}) / 3600))
+[ "$age" -ge 30 ] && found+=("there is no database backup from the last 30 hours")
+
+report=$(printf '%s\n' "${found[@]:-}")
+[ -n "$report" ] && printf '%s\n' "$report"
+mkdir -p "$(dirname "$STATE")"
+previous=$(cat "$STATE" 2>/dev/null)
+if [ -n "${ALERT_WEBHOOK_URL:-}" ] && [ "$report" != "$previous" ]; then
+  text="$(hostname) (${MODE}): ${report:-all checks pass again}"
+  # The address is a credential, so it goes in by file descriptor, not argument.
+  jq -n --arg text "$text" '{text: $text}' |
+    curl --silent --show-error --fail --max-time 20 --output /dev/null \
+      --header 'content-type: application/json' --data-binary @- \
+      --config <(printf 'url = "%s"\n' "$ALERT_WEBHOOK_URL") || {
+      echo "the alert could not be delivered"
+      report=$previous # try again next time
+    }
+fi
+printf '%s' "$report" >"$STATE"
+[ ${#found[@]} -eq 0 ]

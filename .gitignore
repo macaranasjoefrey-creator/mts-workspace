@@ -1,0 +1,23 @@
+node_modules/
+.project_id
+.github_repo
+.env
+.env.*
+
+
+# Build output and local caches
+release/
+.tanstack/
+dist/
+.output/
+*.log
+
+# Local working material, not part of the app
+artifacts/
+attachments/
+screenshots/
+
+.DS_Store
+
+# Package-manager lock marker (not the lockfile)
+.node_modules.lock

@@ -1,0 +1,14 @@
+#!/bin/bash
+# The only command the CI key can run (forced in authorized_keys):
+#   ssh mts-deploy@vm portal <sha> <sha256> < release.tar.gz
+set -euo pipefail
+read -r service sha digest rest <<<"${SSH_ORIGINAL_COMMAND:-}"
+[[ $service =~ ^(portal|agent)$ && $sha =~ ^[0-9a-f]{40}$ && $digest =~ ^[0-9a-f]{64}$ && -z ${rest:-} ]] || {
+  echo "usage: portal|agent <commit> <sha256> < archive" >&2
+  exit 2
+}
+archive=$(mktemp /var/lib/mts/incoming/release.XXXXXX)
+trap 'rm -f "$archive"' EXIT
+# 1 GiB is far above any real release and far below the free disk.
+head -c 1073741824 >"$archive"
+sudo /usr/local/sbin/mts-deploy "$service" "$sha" "$digest" "$archive"

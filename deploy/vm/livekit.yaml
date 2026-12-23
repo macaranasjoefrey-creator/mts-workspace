@@ -1,0 +1,23 @@
+# The LiveKit server for voice calls. Keys come from /etc/mts/livekit.env.
+port: 7880
+# Signaling reaches browsers through Caddy (/rtc); nothing else may call this API.
+bind_addresses:
+  - 127.0.0.1
+rtc:
+  # Audio. Both ports are open in the network rules: UDP normally, TCP for
+  # networks that block it. WebRTC encrypts both.
+  udp_port: 7882
+  tcp_port: 7881
+  # The VM only sees its private address, so it has to be told the public one.
+  use_external_ip: false
+  node_ip: @PUBLIC_IP@
+  # Keeps the private address too, which the voice agent on this VM uses.
+  advertise_internal_ip: true
+room:
+  # One caller and the agent, with room for a supervisor.
+  max_participants: 4
+  empty_timeout: 60
+  departure_timeout: 20
+logging:
+  level: info
+  json: false

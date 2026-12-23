@@ -1,0 +1,19 @@
+[global]
+repo1-type=azure
+repo1-azure-account=@STORAGE_ACCOUNT@
+repo1-azure-container=pgbackrest
+# The VM's managed identity; needs pgBackRest 2.58 or newer.
+repo1-azure-key-type=auto
+repo1-path=/@MODE@
+repo1-retention-full-type=time
+repo1-retention-full=30
+repo1-bundle=y
+repo1-block=y
+compress-type=zst
+process-max=2
+start-fast=y
+log-level-console=warn
+log-level-file=info
+
+[mts]
+pg1-path=/var/lib/postgresql/@PG_MAJOR@/main

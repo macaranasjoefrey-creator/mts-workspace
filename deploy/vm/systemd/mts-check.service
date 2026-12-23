@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the MTS services, disk, memory and backups
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/mts/alert.env
+ExecStart=/usr/local/bin/mts-check
+TimeoutStartSec=2min
+SyslogLevel=err

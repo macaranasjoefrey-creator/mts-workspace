@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly full MTS database backup
+
+[Timer]
+OnCalendar=Sun *-*-* 09:30:00 UTC
+Persistent=true
+Unit=mts-backup@full.service
+
+[Install]
+WantedBy=timers.target

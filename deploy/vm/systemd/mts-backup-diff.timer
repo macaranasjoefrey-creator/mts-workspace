@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily differential MTS database backup
+
+[Timer]
+OnCalendar=Mon..Sat *-*-* 09:30:00 UTC
+Persistent=true
+Unit=mts-backup@diff.service
+
+[Install]
+WantedBy=timers.target

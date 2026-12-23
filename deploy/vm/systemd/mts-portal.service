@@ -1,0 +1,50 @@
+[Unit]
+Description=MTS Portal
+After=network-online.target postgresql.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=mts-portal
+Group=mts-portal
+WorkingDirectory=/opt/mts/portal/current
+EnvironmentFile=/etc/mts/portal.env
+# Where browsers find the LiveKit server on this VM, and its keys.
+EnvironmentFile=-/etc/mts/site.env
+EnvironmentFile=-/etc/mts/livekit.env
+# `env` so that nothing in the file can move the server off loopback.
+ExecStart=/usr/bin/env NODE_ENV=production NITRO_HOST=127.0.0.1 NITRO_PORT=3000 /usr/bin/node .output/server/index.mjs
+Restart=always
+RestartSec=2
+# 78 means the settings are wrong; restarting cannot fix that.
+RestartPreventExitStatus=78
+TimeoutStopSec=20
+MemoryHigh=1536M
+MemoryMax=2G
+OOMScoreAdjust=100
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+# The instance metadata service hands out the VM's identity token.
+IPAddressDeny=169.254.169.254
+
+[Install]
+WantedBy=multi-user.target

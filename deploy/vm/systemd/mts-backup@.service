@@ -1,0 +1,11 @@
+[Unit]
+Description=MTS database backup (%i)
+After=postgresql.service network-online.target
+
+[Service]
+Type=oneshot
+User=postgres
+ExecStart=/usr/bin/pgbackrest --stanza=mts --type=%i backup
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=idle

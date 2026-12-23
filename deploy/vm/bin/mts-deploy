@@ -1,0 +1,141 @@
+#!/bin/bash
+# Install a release and switch to it, or put the previous one back.
+#   mts-deploy portal|agent <sha> <sha256> <archive.tar.gz>
+#   mts-deploy portal|agent --rollback
+#
+# One deployment runs at a time across both services. A failed start restores
+# the previous release. Database migrations are never reversed, so each must
+# work with the release before it.
+set -euo pipefail
+umask 022
+
+service=${1:-}
+case $service in
+  portal) ready=http://127.0.0.1:3000/readyz wait=60 ;;
+  agent) ready=http://127.0.0.1:8081/ wait=180 ;;
+  *) echo "usage: mts-deploy portal|agent <sha> <sha256> <archive> | --rollback" >&2; exit 2 ;;
+esac
+# The MTS_* overrides exist for scripts/mts-deploy.test.mjs; sudo drops them.
+base=${MTS_ROOT:-/opt/mts}/$service
+etc=${MTS_ETC:-/etc/mts}
+unit=mts-$service
+keep=3
+
+say() { echo "[deploy] $*"; }
+fail() { say "FAILED: $*" >&2; exit 1; }
+log() { printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$service" "$*" >>"${MTS_LOG:-/var/log/mts-deploy.log}"; }
+
+exec 9>"${MTS_LOCK:-/run/lock/mts-deploy.lock}"
+flock --wait 1800 9 || fail "another deployment is still running"
+
+current=$(readlink "$base/current" 2>/dev/null || true)
+previous=$(readlink "$base/previous" 2>/dev/null || true)
+
+point() { # <link> <target>
+  ln -sfn "$2" "$base/.$1.new"
+  mv -T "$base/.$1.new" "$base/$1"
+}
+
+start_and_wait() {
+  # For the agent this first waits for calls in progress to end.
+  systemctl restart "$unit" || return 1
+  for ((i = 0; i < wait; i++)); do
+    curl --silent --fail --max-time 3 --output /dev/null "$ready" && return 0
+    [ "$(systemctl show -p ActiveState --value "$unit")" = failed ] && return 1
+    sleep "${MTS_POLL:-1}"
+  done
+  return 1
+}
+
+if [ "${2:-}" = --rollback ]; then
+  [ -n "$previous" ] && [ -d "$base/$previous" ] || fail "there is no previous release"
+  point current "$previous"
+  point previous "$current"
+  start_and_wait || fail "$previous did not become ready; see journalctl -u $unit"
+  log "rolled back from $current to $previous"
+  say "now running $previous"
+  exit 0
+fi
+
+sha=${2:-} digest=${3:-} archive=${4:-}
+[[ $sha =~ ^[0-9a-zA-Z][0-9a-zA-Z_-]{2,63}$ ]] || fail "bad release id"
+[[ $digest =~ ^[0-9a-f]{64}$ ]] || fail "bad checksum"
+[ -f "$etc/$service.env" ] || fail "/etc/mts/$service.env is missing; run mts-fetch-secrets $service"
+[ "$(sha256sum "$archive" | cut -d' ' -f1)" = "$digest" ] || fail "the archive does not match its checksum"
+
+release=$base/releases/$sha
+if [ "$current" = "releases/$sha" ]; then
+  say "$sha is already current; restarting it"
+elif [ ! -d "$release" ]; then
+  staging=$base/releases/.$sha.new
+  rm -rf "$staging"
+  mkdir -p "$staging"
+  trap 'rm -rf "$staging"' EXIT
+  tar --extract --gzip --file "$archive" --directory "$staging" --no-same-owner --no-same-permissions
+  if find "$staging" \( -name .env -o -name '.env.*' \) ! -name .env.example | grep -q .; then
+    fail "the release contains an environment file"
+  fi
+  if [ "$service" = portal ]; then
+    [ -f "$staging/.output/server/index.mjs" ] && [ -f "$staging/scripts/migrate.mjs" ] || fail "this is not a portal release"
+  else
+    [ -f "$staging/src/agent.py" ] && [ -f "$staging/uv.lock" ] || fail "this is not an agent release"
+    # Package installs run code from the packages, so do it without root.
+    chown -R mts-build:mts-build "$staging"
+    runuser -u mts-build -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/var/lib/mts/build \
+      UV_PYTHON=/usr/bin/python3 UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy HF_HOME="$staging/.models" \
+      bash -c 'cd "$1" && uv sync --locked --no-dev --no-editable && .venv/bin/python -m livekit.agents download-files' _ "$staging" ||
+      fail "the agent's packages could not be installed"
+    chown -R root:root "$staging"
+  fi
+  # Readable by the service, writable only by root.
+  chmod -R u=rwX,go=rX "$staging"
+  mv "$staging" "$release"
+  trap - EXIT
+fi
+
+if [ "$service" = portal ]; then
+  if [ "$(cat "$etc/mode" 2>/dev/null)" = production ]; then
+    runuser -u postgres -- pgbackrest --stanza=mts check || fail "backups are not working; fix them before changing the database"
+  fi
+  say "applying migrations"
+  runuser -u mts-migrate -- env -i PATH=/usr/bin:/bin \
+    MIGRATION_DATABASE_URL='postgresql:///mts?host=/var/run/postgresql&user=mts_migrator' \
+    node "$release/scripts/migrate.mjs" || {
+    log "migration failed for $sha; still running $current"
+    fail "migration failed; $current is still running"
+  }
+fi
+
+if [ "$current" != "releases/$sha" ]; then
+  [ -n "$current" ] && point previous "$current"
+  point current "releases/$sha"
+fi
+systemctl enable --quiet "$unit"
+
+if ! start_and_wait; then
+  journalctl -u "$unit" -n 30 --no-pager >&2 || true
+  if [ -n "$current" ] && [ "$current" != "releases/$sha" ]; then
+    point current "$current"
+    [ -n "$previous" ] && point previous "$previous"
+    if start_and_wait; then
+      log "$sha did not start; restored $current"
+      fail "$sha did not become ready; $current is running again"
+    fi
+    log "$sha did not start and $current did not come back"
+    fail "$sha did not become ready AND $current did not come back. The service is down."
+  fi
+  log "$sha did not start; nothing to restore"
+  fail "$sha did not become ready and there is no previous release"
+fi
+
+log "deployed $sha (was ${current:-nothing})"
+say "now running $sha"
+
+# Keep the newest few, and always the two that are linked. Unpacking restores the
+# build time, so mark when this one was installed.
+cd "$base/releases"
+touch "$sha"
+for old in $(ls -1dt -- */ | tail -n +$((keep + 1))); do
+  old=${old%/}
+  [ "releases/$old" = "$(readlink ../current)" ] || [ "releases/$old" = "$(readlink ../previous || true)" ] || rm -rf -- "$old"
+done

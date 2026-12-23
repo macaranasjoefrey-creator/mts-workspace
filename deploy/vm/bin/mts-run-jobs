@@ -1,0 +1,8 @@
+#!/bin/bash
+# Called by mts-jobs.service. The token goes in through stdin so it shows up in
+# neither the process list nor the journal.
+set -euo pipefail
+: "${CRON_SECRET:?CRON_SECRET is not set in /etc/mts/portal.env}"
+curl --silent --show-error --fail --max-time 840 --output /dev/null \
+  --request POST --config - http://127.0.0.1:3000/api/jobs/run \
+  <<<"header = \"Authorization: Bearer ${CRON_SECRET}\""

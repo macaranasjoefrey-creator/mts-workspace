@@ -1,0 +1,36 @@
+{
+	email {$MTS_ACME_EMAIL}
+	skip_install_trust
+}
+
+{$MTS_SITE_ADDRESS} {
+	# Optional switches that setup and operators drop in: maintenance.caddy, hsts.caddy.
+	import /etc/caddy/mts.d/*.caddy
+
+	encode zstd gzip
+	request_body {
+		max_size 25MB
+	}
+
+	# Readiness and the job route are for this machine only.
+	@internal path /readyz /readyz/* /api/jobs/*
+	respond @internal 404
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	# Voice calls: only the route browsers join through. The LiveKit API and the
+	# agent's own connection stay on this machine.
+	@calls path /rtc /rtc/*
+	reverse_proxy @calls 127.0.0.1:7880
+
+	# WebSocket upgrades (/api/live) pass through here too.
+	reverse_proxy 127.0.0.1:3000 {
+		# Covers the second or two a release takes to restart.
+		lb_try_duration 15s
+		lb_try_interval 250ms
+	}
+}
